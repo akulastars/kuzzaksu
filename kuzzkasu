@@ -1,0 +1,335 @@
+```
+import telebot
+import sqlite3
+import schedule
+import time
+import threading
+
+# ============================================
+# НАСТРОЙКИ БОТА
+# ============================================
+# Вставьте сюда токен от @BotFather
+BOT_TOKEN = "9148998678:AAGiCIRjQ8jQlxx8PigqtjevtPvaDSLMMGg"
+
+# Создаем объект бота
+bot = telebot.TeleBot(BOT_TOKEN)
+
+# ============================================
+# БАЗА ДАННЫХ
+# ============================================
+# Словарь для хранения состояний пользователей (FSM)
+# Формат: {chat_id: {"state": "ожидание_username", "data": {...}}}
+user_states = {}
+
+def init_database():
+    """Создаем базу данных и таблицы, если их нет"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    
+    # Таблица пользователей (все, кто запустил бота)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            chat_id INTEGER PRIMARY KEY,
+            username TEXT
+        )
+    ''')
+    
+    # Таблица периодических сообщений
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS scheduled_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender_chat_id INTEGER,
+            receiver_chat_id INTEGER,
+            text TEXT,
+            interval_minutes INTEGER,
+            is_active INTEGER DEFAULT 1
+        )
+    ''')
+    
+    conn.commit()
+    conn.close()
+
+def save_user(chat_id, username):
+    """Сохраняем пользователя в базу данных"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT OR REPLACE INTO users (chat_id, username) VALUES (?, ?)
+    ''', (chat_id, username))
+    conn.commit()
+    conn.close()
+
+def get_user_by_username(username):
+    """Ищем пользователя по username"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT chat_id FROM users WHERE username = ?', (username,))
+    result = cursor.fetchone()
+    conn.close()
+    return result[0] if result else None
+
+def save_scheduled_message(sender_chat_id, receiver_chat_id, text, interval_minutes):
+    """Сохраняем периодическое сообщение в базу"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT INTO scheduled_messages (sender_chat_id, receiver_chat_id, text, interval_minutes, is_active)
+        VALUES (?, ?, ?, ?, 1)
+    ''', (sender_chat_id, receiver_chat_id, text, interval_minutes))
+    conn.commit()
+    conn.close()
+
+def get_all_active_scheduled_messages():
+    """Получаем все активные периодические сообщения"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM scheduled_messages WHERE is_active = 1')
+    results = cursor.fetchall()
+    conn.close()
+    return results
+
+def stop_all_scheduled_messages(sender_chat_id):
+    """Останавливаем все периодические сообщения пользователя"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('UPDATE scheduled_messages SET is_active = 0 WHERE sender_chat_id = ?', (sender_chat_id,))
+    conn.commit()
+    conn.close()
+
+# ============================================
+# ФУНКЦИЯ ОТПРАВКИ ПЕРИОДИЧЕСКИХ СООБЩЕНИЙ
+# ============================================
+def send_scheduled_message(receiver_chat_id, text):
+    """Отправляем периодическое сообщение (анонимно)"""
+    try:
+        bot.send_message(receiver_chat_id, text)
+    except Exception as e:
+        print(f"Ошибка отправки сообщения пользователю {receiver_chat_id}: {e}")
+
+def schedule_all_messages():
+    """Загружаем все периодические сообщения из базы и запускаем их"""
+    messages = get_all_active_scheduled_messages()
+    for msg in messages:
+        # msg: (id, sender_chat_id, receiver_chat_id, text, interval_minutes, is_active)
+        receiver_chat_id = msg[2]
+        text = msg[3]
+        interval_minutes = msg[4]
+        
+        # Создаем задачу с нужным интервалом
+        if interval_minutes == 30:
+            schedule.every(30).minutes.do(send_scheduled_message, receiver_chat_id, text)
+        elif interval_minutes == 60:
+            schedule.every(60).minutes.do(send_scheduled_message, receiver_chat_id, text)
+        
+        print(f"Запланировано сообщение для {receiver_chat_id} каждые {interval_minutes} минут")
+
+def run_scheduler():
+    """Запускаем планировщик в отдельном потоке"""
+    while True:
+        schedule.run_pending()
+        time.sleep(1)
+
+# ============================================
+# ОБРАБОТЧИКИ КОМАНД
+# ============================================
+
+@bot.message_handler(commands=['start'])
+def start_command(message):
+    """Обработчик команды /start"""
+    chat_id = message.chat.id
+    username = message.from_user.username
+    
+    # Сохраняем пользователя в базу
+    save_user(chat_id, username)
+    
+    # Формируем приветствие
+    if username:
+        greeting = f"Привет, @{username}! Это бот, в котором ты можешь отправить напоминание своему другу."
+    else:
+        greeting = "Привет! Это бот, в котором ты можешь отправить напоминание своему другу."
+    
+    bot.reply_to(message, greeting)
+
+@bot.message_handler(commands=['remind'])
+def remind_command(message):
+    """Обработчик команды /remind - начало диалога"""
+    chat_id = message.chat.id
+    
+    # Устанавливаем состояние "ожидание username"
+    user_states[chat_id] = {"state": "waiting_username"}
+    
+    bot.reply_to(message, "Кому вы хотите отправить текст? Напишите @username получателя.")
+
+@bot.message_handler(commands=['time'])
+def time_command(message):
+    """Обработчик команды /time - настройка периодических сообщений"""
+    chat_id = message.chat.id
+    
+    # Устанавливаем состояние "ожидание username для периодических сообщений"
+    user_states[chat_id] = {"state": "waiting_time_username"}
+    
+    bot.reply_to(message, "Кому вы хотите отправлять периодические сообщения? Напишите @username получателя.")
+
+@bot.message_handler(commands=['stop'])
+def stop_command(message):
+    """Обработчик команды /stop - отмена всех периодических сообщений"""
+    chat_id = message.chat.id
+    stop_all_scheduled_messages(chat_id)
+    bot.reply_to(message, "Все ваши периодические сообщения отменены.")
+
+@bot.message_handler(commands=['myid'])
+def myid_command(message):
+    """Обработчик команды /myid - показать chat_id"""
+    chat_id = message.chat.id
+    bot.reply_to(message, f"Ваш Chat ID: {chat_id}")
+
+# ============================================
+# ОБРАБОТКА ТЕКСТОВЫХ СООБЩЕНИЙ (FSM)
+# ============================================
+
+@bot.message_handler(func=lambda message: message.chat.id in user_states)
+def handle_text_messages(message):
+    """Обрабатываем текстовые сообщения в зависимости от состояния пользователя"""
+    chat_id = message.chat.id
+    text = message.text
+    state_data = user_states.get(chat_id, {})
+    state = state_data.get("state")
+    
+    # ========================================
+    # СОСТОЯНИЕ: ожидание username для /remind
+    # ========================================
+    if state == "waiting_username":
+        # Проверяем, что это username
+        if text.startswith('@'):
+            username = text[1:]  # Убираем символ @
+            
+            # Сохраняем username и переходим к ожиданию текста
+            user_states[chat_id] = {
+                "state": "waiting_text",
+                "data": {"receiver_username": username}
+            }
+            
+            bot.reply_to(message, "Какой текст вы хотите отправить?")
+        else:
+            bot.reply_to(message, "Пожалуйста, отправьте @username (начинается с @)")
+    
+    # ========================================
+    # СОСТОЯНИЕ: ожидание текста для /remind
+    # ========================================
+    elif state == "waiting_text":
+        receiver_username = state_data["data"]["receiver_username"]
+        
+        # Ищем получателя в базе
+        receiver_chat_id = get_user_by_username(receiver_username)
+        
+        if receiver_chat_id:
+            # Отправляем сообщение анонимно (от имени бота)
+            try:
+                bot.send_message(receiver_chat_id, text)
+                bot.reply_to(message, "Сообщение успешно отправлено!")
+            except Exception as e:
+                bot.reply_to(message, f"Ошибка отправки сообщения: {e}")
+        else:
+            bot.reply_to(message, "У этого человека не запущен бот. Попросите его запустить, чтобы передать ваше сообщение.")
+        
+        # Очищаем состояние
+        del user_states[chat_id]
+    
+    # ========================================
+    # СОСТОЯНИЕ: ожидание username для /time
+    # ========================================
+    elif state == "waiting_time_username":
+        if text.startswith('@'):
+            username = text[1:]
+            
+            user_states[chat_id] = {
+                "state": "waiting_interval",
+                "data": {"receiver_username": username}
+            }
+            
+            bot.reply_to(message, "Как часто вы хотите отправлять сообщения? Напишите 'каждый час' или 'каждые 30 минут'.")
+        else:
+            bot.reply_to(message, "Пожалуйста, отправьте @username (начинается с @)")
+    
+    # ========================================
+    # СОСТОЯНИЕ: ожидание интервала для /time
+    # ========================================
+    elif state == "waiting_interval":
+        text_lower = text.lower()
+        
+        if '30' in text_lower or 'полчаса' in text_lower:
+            interval_minutes = 30
+        elif 'час' in text_lower or '60' in text_lower:
+            interval_minutes = 60
+        else:
+            bot.reply_to(message, "Пожалуйста, напишите 'каждый час' или 'каждые 30 минут'.")
+            return
+        
+        user_states[chat_id] = {
+            "state": "waiting_time_text",
+            "data": {
+                "receiver_username": state_data["data"]["receiver_username"],
+                "interval_minutes": interval_minutes
+            }
+        }
+        
+        bot.reply_to(message, "Какой текст вы хотите отправлять?")
+    
+    # ========================================
+    # СОСТОЯНИЕ: ожидание текста для /time
+    # ========================================
+    elif state == "waiting_time_text":
+        receiver_username = state_data["data"]["receiver_username"]
+        interval_minutes = state_data["data"]["interval_minutes"]
+        
+        # Ищем получателя в базе
+        receiver_chat_id = get_user_by_username(receiver_username)
+        
+        if receiver_chat_id:
+            # Сохраняем периодическое сообщение в базу
+            save_scheduled_message(chat_id, receiver_chat_id, text, interval_minutes)
+            
+            # Добавляем задачу в планировщик
+            if interval_minutes == 30:
+                schedule.every(30).minutes.do(send_scheduled_message, receiver_chat_id, text)
+            elif interval_minutes == 60:
+                schedule.every(60).minutes.do(send_scheduled_message, receiver_chat_id, text)
+            
+            bot.reply_to(message, f"Настроено! Каждые {interval_minutes} минут бот будет отправлять анонимное сообщение этому человеку.")
+        else:
+            bot.reply_to(message, "У этого человека не запущен бот. Попросите его запустить, чтобы настроить периодические сообщения.")
+        
+        # Очищаем состояние
+        del user_states[chat_id]
+    
+    # ========================================
+    # НЕИЗВЕСТНОЕ СОСТОЯНИЕ
+    # ========================================
+    else:
+        bot.reply_to(message, "Что-то пошло не так. Попробуйте начать сначала.")
+        if chat_id in user_states:
+            del user_states[chat_id]
+
+# ============================================
+# ЗАПУСК БОТА
+# ============================================
+
+if __name__ == "__main__":
+    print("Запуск бота...")
+    
+    # Инициализируем базу данных
+    init_database()
+    
+    # Загружаем и запускаем все периодические сообщения из базы
+    schedule_all_messages()
+    
+    # Запускаем планировщик в отдельном потоке
+    scheduler_thread = threading.Thread(target=run_scheduler, daemon=True)
+    scheduler_thread.start()
+    
+    print("Бот запущен и работает!")
+    
+    # Запускаем бота
+    bot.infinity_polling()
+
+```
